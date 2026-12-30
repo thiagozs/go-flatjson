@@ -199,6 +199,7 @@ go test -v ./examples
 go test -race ./...
 go vet ./...
 go test -fuzz FuzzEnvelope -fuzztime=30s
+go test -fuzz FuzzStructEncoding -fuzztime=30s
 ```
 
 ## Economia de espaço
@@ -236,7 +237,59 @@ Tamanhos medidos com 1.000 registros pequenos no Go 1.27.0, Linux amd64, Intel C
 | Row | 17443 | 2294 |
 | Column | 15452 | 1920 |
 
-A conversão em lote usa JSON intermediário e mapas por registro. Nesta execução, o modo flat alocou 810.328 bytes e o JSON padrão alocou 196.800 bytes. Uma única iteração é insuficiente para avaliar a taxa de processamento. Teste com seus dados e as configurações de compressão do seu ambiente.
+A leitura em lote reconstrói o JSON padrão antes de desserializar, e a serialização de mapas ou a conversão com `Pack` cria um mapa por registro. A serialização de structs não faz nenhuma das duas coisas. Uma única iteração é insuficiente para avaliar a taxa de processamento. Teste com seus dados e as configurações de compressão do seu ambiente.
+
+## FlatJSON e JSON com GZIP
+
+O [`BenchmarkGZIP`](benchmark_gzip_test.go) mede os dois lados de uma transferência. A codificação inclui serialização e compressão. A decodificação inclui descompressão e desserialização. Os registros são leituras de sensores com quatro campos e valores pseudoaleatórios com semente fixa. O GZIP usa a compressão padrão, e o compressor e o descompressor são reaproveitados.
+
+```sh
+go test -run '^$' -bench '^BenchmarkGZIP$' -benchmem -count=8 -benchtime=200ms
+```
+
+Medianas de 8 execuções no Go 1.27.0, Linux amd64, Intel Core Ultra 7 355, fixadas nos núcleos de desempenho com `taskset -c 0-3`. A medição foi feita em um notebook com outros programas abertos e os tempos variaram entre execuções, então trate-os como ordem de grandeza. Os tamanhos e as contagens de alocações são muito mais estáveis.
+
+### 1.000 registros
+
+| Formato | Bytes trafegados | Codificação (µs) | Codificação B/op | Codificação allocs/op | Decodificação (µs) | Decodificação B/op | Decodificação allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| JSON | 124.710 | 264 | 131.544 | 3 | 409 | 104.187 | 911 |
+| JSON + GZIP | 9.951 | 679 | 150.580 | 4 | 563 | 104.894 | 921 |
+| Flat | 35.819 | 465 | 394.490 | 22 | 1.083 | 598.272 | 962 |
+| Flat + GZIP | 8.609 | 753 | 438.207 | 25 | 1.233 | 599.318 | 970 |
+| Row | 37.832 | 507 | 396.104 | 23 | 1.093 | 598.448 | 965 |
+| Row + GZIP | 8.632 | 815 | 442.204 | 25 | 1.404 | 599.526 | 974 |
+| Column | 35.843 | 549 | 395.336 | 22 | 1.071 | 696.904 | 970 |
+| Column + GZIP | 8.067 | 724 | 435.659 | 25 | 1.439 | 698.277 | 981 |
+
+### Por tamanho da coleção
+
+CPU é a soma dos tempos de codificação e decodificação. O ponto de equilíbrio é a largura de banda abaixo da qual os bytes economizados em relação a JSON + GZIP compensam o tempo extra de CPU.
+
+| Registros | Formato | Bytes trafegados | CPU (µs) | Equilíbrio contra JSON + GZIP |
+| ---: | --- | ---: | ---: | ---: |
+| 10 | JSON + GZIP | 241 | 18 | |
+| 10 | Flat + GZIP | 233 | 39 | 3,0 Mbit/s |
+| 10 | Column + GZIP | 248 | 39 | nunca (maior) |
+| 100 | JSON + GZIP | 1.174 | 121 | |
+| 100 | Flat + GZIP | 1.010 | 222 | 13,0 Mbit/s |
+| 100 | Column + GZIP | 998 | 236 | 12,3 Mbit/s |
+| 1.000 | JSON + GZIP | 9.951 | 1.242 | |
+| 1.000 | Flat + GZIP | 8.609 | 1.986 | 14,4 Mbit/s |
+| 1.000 | Column + GZIP | 8.067 | 2.163 | 16,4 Mbit/s |
+| 10.000 | JSON + GZIP | 98.006 | 10.779 | |
+| 10.000 | Flat + GZIP | 84.178 | 16.213 | 20,4 Mbit/s |
+| 10.000 | Column + GZIP | 74.526 | 18.136 | 25,5 Mbit/s |
+
+O ponto de equilíbrio é `8 × bytes economizados / segundos extras de CPU`. O cálculo considera uma transferência por vez, com codificação, transmissão e decodificação em sequência, e ignora latência, comportamento do TCP e pressão no GC sob concorrência.
+
+### Quando a redução do payload compensa
+
+- **GZIP disponível nas duas pontas.** Em redes entre serviços, prefira JSON + GZIP. FlatJSON + GZIP elimina até 24% mais bytes neste teste (Column, 10.000 registros), mas custa de 1,5 a 2,1 vezes mais CPU entre 10 e 10.000 registros e aloca mais. Só ajuda em enlaces abaixo de cerca de 25 Mbit/s, ou quando o byte custa muito mais que o tempo de CPU. Com 1.000 registros, um milhão de transferências economiza 1,3 GB (Flat) ao custo de cerca de 750 segundos extras de CPU.
+- **Sem possibilidade de compressão.** Flat é 71% menor que JSON com 1.000 registros e compensa o custo de CPU abaixo de cerca de 800 Mbit/s.
+- **JSON + GZIP contra JSON puro.** Com 1.000 registros, a compressão compensa abaixo de cerca de 1,6 Gbit/s.
+
+A serialização de structs chama o `encoding/json` uma vez e copia as células do resultado. A maior parte do custo extra está na desserialização, que reconstrói o JSON padrão e depois o processa com o `encoding/json`. Mapas e `Pack` ainda criam um mapa por registro ao serializar. O pacote [`http`](http/http.go) cria um compressor GZIP a cada resposta e, por isso, aloca mais do que mostram estes números. Os resultados dependem dos dados: ajuste `sensorReadings` para se parecer com os seus antes de decidir.
 
 ## Licença
 

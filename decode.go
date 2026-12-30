@@ -135,12 +135,18 @@ func read(data []byte, emit bool, opts []Option, info *Info) ([]byte, error) {
 	if v := h["presence"]; v != nil && (json.Unmarshal(v, &masks) != nil || masks == nil || len(masks) != n) {
 		return nil, fail("invalid presence")
 	}
-	out := []byte{'['}
+	var out []byte
 	keys := make([][]byte, w)
+	width := 2
 	for i, k := range cols {
 		keys[i], _ = c.json(k)
+		width += len(keys[i]) + 2
+	}
+	if emit {
+		out = append(make([]byte, 0, c.expandedSize(len(h["lines"]), n, width)), '[')
 	}
 	row := make([]raw, w)
+	var parsed []raw
 	for i := range n {
 		switch m {
 		case ModeColumn:
@@ -148,7 +154,8 @@ func read(data []byte, emit bool, opts []Option, info *Info) ([]byte, error) {
 				row[j] = vectors[j][i]
 			}
 		case ModeRow:
-			row, e = split(lines[i])
+			parsed, e = splitInto(parsed[:0], lines[i])
+			row = parsed
 			if e != nil || len(row) != w {
 				return nil, fail("invalid row %d", i)
 			}
@@ -205,10 +212,28 @@ func read(data []byte, emit bool, opts []Option, info *Info) ([]byte, error) {
 		return nil, nil
 	}
 	out = append(out, ']')
-	if !c.noHTML {
+	if !c.noHTML && needsHTMLEscape(out) {
 		var buf bytes.Buffer
 		json.HTMLEscape(&buf, out)
 		out = buf.Bytes()
 	}
 	return out, c.bounds(out)
+}
+
+// expandedSize estimates the length of the records rebuilt from an envelope.
+func (c config) expandedSize(cells, records, width int) int {
+	limit := maxPrealloc * 64
+	if c.size > 0 {
+		limit = min(limit, c.size)
+	}
+	if records > (limit-cells)/width {
+		return max(limit, 1)
+	}
+	return max(cells+records*width+1, 1)
+}
+
+// needsHTMLEscape reports whether json.HTMLEscape would change b.
+func needsHTMLEscape(b []byte) bool {
+	return bytes.IndexByte(b, '<') >= 0 || bytes.IndexByte(b, '>') >= 0 || bytes.IndexByte(b, '&') >= 0 ||
+		bytes.Contains(b, []byte("\u2028")) || bytes.Contains(b, []byte("\u2029"))
 }

@@ -199,6 +199,7 @@ go test -v ./examples
 go test -race ./...
 go vet ./...
 go test -fuzz FuzzEnvelope -fuzztime=30s
+go test -fuzz FuzzStructEncoding -fuzztime=30s
 ```
 
 ## Payload savings
@@ -236,7 +237,59 @@ Measured sizes for 1,000 small records on Go 1.27.0, Linux amd64, Intel Core Ult
 | Row | 17443 | 2294 |
 | Column | 15452 | 1920 |
 
-Batch conversion uses intermediate JSON and record maps. In this run flat encoding allocated 810,328 bytes versus 196,800 for standard JSON. A single iteration cannot establish throughput. Measure your own data with your transport compression settings.
+Batch decoding rebuilds standard JSON before decoding it, and encoding maps or converting with `Pack` builds a map per record. Encoding structs does neither. A single iteration cannot establish throughput. Measure your own data with your transport compression settings.
+
+## FlatJSON vs JSON with GZIP
+
+[`BenchmarkGZIP`](benchmark_gzip_test.go) measures both sides of a transfer. Encode is serialization plus compression. Decode is decompression plus deserialization. Records are sensor readings with four fields and seeded pseudorandom values. GZIP uses default compression, and the writer and reader are reused.
+
+```sh
+go test -run '^$' -bench '^BenchmarkGZIP$' -benchmem -count=8 -benchtime=200ms
+```
+
+Medians of 8 runs on Go 1.27.0, Linux amd64, Intel Core Ultra 7 355, pinned to performance cores with `taskset -c 0-3`. This was a laptop with other programs open and timings varied between runs, so read them as orders of magnitude. Sizes and allocation counts are far more stable.
+
+### 1,000 records
+
+| Format | Wire bytes | Encode (µs) | Encode B/op | Encode allocs/op | Decode (µs) | Decode B/op | Decode allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| JSON | 124,710 | 264 | 131,544 | 3 | 409 | 104,187 | 911 |
+| JSON + GZIP | 9,951 | 679 | 150,580 | 4 | 563 | 104,894 | 921 |
+| Flat | 35,819 | 465 | 394,490 | 22 | 1,083 | 598,272 | 962 |
+| Flat + GZIP | 8,609 | 753 | 438,207 | 25 | 1,233 | 599,318 | 970 |
+| Row | 37,832 | 507 | 396,104 | 23 | 1,093 | 598,448 | 965 |
+| Row + GZIP | 8,632 | 815 | 442,204 | 25 | 1,404 | 599,526 | 974 |
+| Column | 35,843 | 549 | 395,336 | 22 | 1,071 | 696,904 | 970 |
+| Column + GZIP | 8,067 | 724 | 435,659 | 25 | 1,439 | 698,277 | 981 |
+
+### By collection size
+
+CPU is encode plus decode time. Break-even is the bandwidth below which the bytes saved against JSON + GZIP repay the extra CPU time.
+
+| Records | Format | Wire bytes | CPU (µs) | Break-even against JSON + GZIP |
+| ---: | --- | ---: | ---: | ---: |
+| 10 | JSON + GZIP | 241 | 18 | |
+| 10 | Flat + GZIP | 233 | 39 | 3.0 Mbit/s |
+| 10 | Column + GZIP | 248 | 39 | never (larger) |
+| 100 | JSON + GZIP | 1,174 | 121 | |
+| 100 | Flat + GZIP | 1,010 | 222 | 13.0 Mbit/s |
+| 100 | Column + GZIP | 998 | 236 | 12.3 Mbit/s |
+| 1,000 | JSON + GZIP | 9,951 | 1,242 | |
+| 1,000 | Flat + GZIP | 8,609 | 1,986 | 14.4 Mbit/s |
+| 1,000 | Column + GZIP | 8,067 | 2,163 | 16.4 Mbit/s |
+| 10,000 | JSON + GZIP | 98,006 | 10,779 | |
+| 10,000 | Flat + GZIP | 84,178 | 16,213 | 20.4 Mbit/s |
+| 10,000 | Column + GZIP | 74,526 | 18,136 | 25.5 Mbit/s |
+
+Break-even is `8 × bytes saved / extra CPU seconds`. It assumes one transfer at a time, with encode, transmission and decode in sequence, and ignores latency, TCP behavior and GC pressure under concurrency.
+
+### When the smaller payload pays off
+
+- **GZIP is available on both ends.** Prefer JSON + GZIP on service networks. FlatJSON + GZIP removes up to 24% more bytes here (Column, 10,000 records) but costs 1.5 to 2.1 times the CPU from 10 to 10,000 records, and allocates more. It helps only on links slower than about 25 Mbit/s, or when a byte costs much more than CPU time. For 1,000 records, a million transfers save 1.3 GB (Flat) for about 750 extra CPU seconds.
+- **Compression is not an option.** Flat is 71% smaller than JSON at 1,000 records and repays its CPU cost below about 800 Mbit/s.
+- **JSON + GZIP against plain JSON.** At 1,000 records, compression pays off below about 1.6 Gbit/s.
+
+Struct encoding calls `encoding/json` once and copies the cells from its output. Most of the extra cost is in decoding, which rebuilds standard JSON and then runs `encoding/json` on it. Maps and `Pack` still build a map per record when encoding. The [`http`](http/http.go) package creates a new GZIP writer per response, so it allocates more than these figures show. Results depend on your data, so change `sensorReadings` to match it before deciding.
 
 ## License
 

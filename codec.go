@@ -11,7 +11,20 @@ import (
 type raw = json.RawMessage
 type record = map[string]raw
 
-func trim(b []byte) []byte { return bytes.Trim(b, " \r\t\n") }
+// trim removes JSON whitespace and returns nil when nothing remains.
+func trim(b []byte) []byte {
+	for len(b) > 0 && space(b[0]) {
+		b = b[1:]
+	}
+	for len(b) > 0 && space(b[len(b)-1]) {
+		b = b[:len(b)-1]
+	}
+	if len(b) == 0 {
+		return nil
+	}
+	return b
+}
+func space(c byte) bool { return c == ' ' || c == '\n' || c == '\r' || c == '\t' }
 
 // end returns the end of one value in already validated JSON.
 func end(b []byte) int {
@@ -42,13 +55,22 @@ func end(b []byte) int {
 	}
 	return len(b)
 }
-func split(b []byte) ([]raw, error) {
+func split(b []byte) ([]raw, error) { return splitInto(nil, b) }
+
+// maxPrealloc bounds the capacity reserved from estimates about untrusted input.
+const maxPrealloc = 1 << 16
+
+// splitInto appends the elements of an array to out, reusing its capacity.
+func splitInto(out []raw, b []byte) ([]raw, error) {
 	b = trim(b)
 	if len(b) < 2 || b[0] != '[' {
 		return nil, fail("expected array")
 	}
 	b = trim(b[1 : len(b)-1])
-	var out []raw
+	if out == nil && len(b) > 0 {
+		// Commas inside strings or nested values only make this an overestimate.
+		out = make([]raw, 0, min(bytes.Count(b, []byte{','})+1, maxPrealloc))
+	}
 	for len(b) > 0 {
 		i := end(b)
 		out = append(out, trim(b[:i]))
@@ -143,7 +165,7 @@ func (c config) json(v any) ([]byte, error) {
 	return trim(buf.Bytes()), nil
 }
 func (c config) decode(b []byte, v any) error {
-	d := json.NewDecoder(bytes.NewReader(b))
+	d := json.NewDecoder(bytes.NewBuffer(b))
 	if !c.floats {
 		d.UseNumber()
 	}
@@ -204,6 +226,17 @@ func MarshalWithOptions(v any, opts ...Option) ([]byte, error) {
 		}
 		cols = s.Columns
 	}
+	if t.Kind() == reflect.Struct && cols != nil {
+		if b, ok := c.packStructs(rv, t, cols); ok {
+			return b, nil
+		}
+	}
+	return c.packRecords(rv, cols)
+}
+
+// packRecords encodes one record at a time. It handles every input and reports
+// the errors for the ones packStructs declines.
+func (c config) packRecords(rv reflect.Value, cols []string) ([]byte, error) {
 	return c.pack(rv.Len(), cols, func(i int) (record, []string, error) {
 		x := rv.Index(i)
 		if x.CanAddr() && x.Kind() == reflect.Struct {
